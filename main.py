@@ -20,17 +20,9 @@ from dotenv import load_dotenv
 load_dotenv()
 
 # ---------------------------------------------------------------
-# Database configuration
-#   * If TURSO_DATABASE_URL is set  -> Turso (libsql) cloud database (persistent on Render)
-#   * Otherwise                     -> local SQLite file via aiosqlite (local development)
+# Database configuration: local SQLite file via aiosqlite
 # ---------------------------------------------------------------
-DB_NAME = os.getenv("DB_NAME", "platform_data.db")  # local SQLite fallback path
-TURSO_DATABASE_URL = os.getenv("TURSO_DATABASE_URL", "").strip()
-TURSO_AUTH_TOKEN = os.getenv("TURSO_AUTH_TOKEN", "").strip()
-USE_TURSO = bool(TURSO_DATABASE_URL)
-
-if USE_TURSO:
-    import libsql_client  # only required when Turso is configured
+DB_NAME = os.getenv("DB_NAME", "platform_data.db")
 SECRET_KEY = os.getenv("SECRET_KEY", "fallback_secret_key_please_change_in_production")
 ALGORITHM = "HS256"
 
@@ -313,122 +305,14 @@ CLOSINGS = {
 
 
 # ---------------------------------------------------------------
-# Database access layer
-# Exposes one aiosqlite-style interface for both backends so every
-# endpoint can simply do:  async with get_db() as db: ...
+# Database access layer (local SQLite file via aiosqlite)
+# Every endpoint does:  async with get_db() as db: ...
 # ---------------------------------------------------------------
-class TursoRow:
-    """Row supporting row[0], row["col"], tuple unpacking and dict(row)."""
-    __slots__ = ("_cols", "_vals")
-
-    def __init__(self, cols, vals):
-        self._cols = cols
-        self._vals = vals
-
-    def __getitem__(self, key):
-        if isinstance(key, (int, slice)):
-            return self._vals[key]
-        try:
-            return self._vals[self._cols.index(key)]
-        except ValueError:
-            raise KeyError(key)
-
-    def __iter__(self):
-        return iter(self._vals)
-
-    def __len__(self):
-        return len(self._vals)
-
-    def keys(self):
-        return list(self._cols)
-
-
-class TursoCursor:
-    def __init__(self, result_set):
-        cols = list(result_set.columns)
-        self._rows = [
-            TursoRow(cols, [r[i] for i in range(len(cols))]) for r in result_set.rows
-        ]
-        self.lastrowid = getattr(result_set, "last_insert_rowid", None)
-        self.rowcount = getattr(result_set, "rows_affected", None)
-
-    async def fetchone(self):
-        return self._rows[0] if self._rows else None
-
-    async def fetchall(self):
-        return list(self._rows)
-
-
-class _AwaitableCursor:
-    """Lets `await db.execute(...)` and `async with db.execute(...) as cur` both work."""
-
-    def __init__(self, coro):
-        self._coro = coro
-        self._cursor = None
-
-    def __await__(self):
-        return self._coro.__await__()
-
-    async def __aenter__(self):
-        self._cursor = await self._coro
-        return self._cursor
-
-    async def __aexit__(self, exc_type, exc, tb):
-        return False
-
-
-class TursoConnection:
-    """Thin aiosqlite-compatible wrapper around a libsql_client client.
-
-    Turso runs each statement over HTTP and commits it immediately,
-    so commit() is a no-op kept for API compatibility.
-    """
-
-    def __init__(self, client):
-        self._client = client
-
-    async def _run(self, sql, params):
-        result_set = await self._client.execute(sql, list(params))
-        return TursoCursor(result_set)
-
-    def execute(self, sql, params=()):
-        return _AwaitableCursor(self._run(sql, params))
-
-    async def commit(self):
-        return None
-
-
-_turso_client = None
-
-
-def _get_turso_client():
-    global _turso_client
-    if _turso_client is None:
-        # libsql:// uses websockets; https:// is more reliable on hosted platforms like Render
-        url = TURSO_DATABASE_URL
-        if url.startswith("libsql://"):
-            url = "https://" + url[len("libsql://"):]
-        _turso_client = libsql_client.create_client(url=url, auth_token=TURSO_AUTH_TOKEN or None)
-    return _turso_client
-
-
-async def close_turso_client():
-    global _turso_client
-    if _turso_client is not None:
-        try:
-            await _turso_client.close()
-        finally:
-            _turso_client = None
-
-
 @asynccontextmanager
 async def get_db():
-    if USE_TURSO:
-        yield TursoConnection(_get_turso_client())
-    else:
-        async with aiosqlite.connect(DB_NAME, timeout=10.0) as db:
-            db.row_factory = aiosqlite.Row
-            yield db
+    async with aiosqlite.connect(DB_NAME, timeout=10.0) as db:
+        db.row_factory = aiosqlite.Row
+        yield db
 
 
 SCHEMA_STATEMENTS = [
@@ -474,17 +358,13 @@ SCHEMA_STATEMENTS = [
 
 
 async def init_db():
-    if USE_TURSO:
-        print("[DB] Using Turso (libsql) cloud database")
-    else:
-        print(f"[DB] TURSO_DATABASE_URL not set - using local SQLite file: {DB_NAME}")
-        db_dir = os.path.dirname(DB_NAME)
-        if db_dir:
-            os.makedirs(db_dir, exist_ok=True)
+    print(f"[DB] Using local SQLite file: {DB_NAME}")
+    db_dir = os.path.dirname(DB_NAME)
+    if db_dir:
+        os.makedirs(db_dir, exist_ok=True)
 
     async with get_db() as db:
-        if not USE_TURSO:
-            await db.execute("PRAGMA busy_timeout = 5000")
+        await db.execute("PRAGMA busy_timeout = 5000")
 
         for stmt in SCHEMA_STATEMENTS:
             await db.execute(stmt)
@@ -500,11 +380,7 @@ async def init_db():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
-    try:
-        yield
-    finally:
-        if USE_TURSO:
-            await close_turso_client()
+    yield
 
 # NOTE: `app` must be created BEFORE any @app.get / @app.post decorator below.
 app = FastAPI(title="ReviewPlatform API", lifespan=lifespan)
